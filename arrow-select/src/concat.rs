@@ -18,9 +18,7 @@
 //! ```
 
 use crate::dictionary::{KeyMapping, merge_dictionary_values, should_merge_dictionary_values};
-use arrow_array::builder::{
-    BooleanBuilder, GenericByteBuilder, GenericByteViewBuilder, PrimitiveBuilder,
-};
+use arrow_array::builder::{BooleanBuilder, GenericByteBuilder, PrimitiveBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::*;
 use arrow_array::*;
@@ -86,12 +84,54 @@ fn fixed_size_list_capacity(
 }
 
 fn concat_byte_view<B: ByteViewType>(arrays: &[&dyn Array]) -> Result<ArrayRef, ArrowError> {
-    let mut builder =
-        GenericByteViewBuilder::<B>::with_capacity(arrays.iter().map(|a| a.len()).sum());
+    // Arrays sliced or filtered from one batch share its data buffers. Keep each distinct
+    // buffer once: appending every array's buffer list would grow the result's list with the
+    // number of arrays times their buffers (millions of handles for a hash join's build side
+    // made of many small batches over the same pages).
+    let len: usize = arrays.iter().map(|a| a.len()).sum();
+    let mut buffers: Vec<arrow_buffer::Buffer> = Vec::new();
+    let mut seen: std::collections::HashMap<(usize, usize), u32> = std::collections::HashMap::new();
+    let mut views: Vec<u128> = Vec::with_capacity(len);
+    let mut nulls = arrow_buffer::NullBufferBuilder::new(len);
     for &array in arrays {
-        builder.append_array(array.as_byte_view());
+        let array = array.as_byte_view::<B>();
+        let mut remap = Vec::with_capacity(array.data_buffers().len());
+        for buffer in array.data_buffers().iter() {
+            let key = (buffer.as_ptr() as usize, buffer.len());
+            let index = match seen.get(&key) {
+                Some(index) => *index,
+                None => {
+                    let index = u32::try_from(buffers.len()).map_err(|_| {
+                        ArrowError::InvalidArgumentError("too many data buffers".to_owned())
+                    })?;
+                    buffers.push(buffer.clone());
+                    seen.insert(key, index);
+                    index
+                }
+            };
+            remap.push(index);
+        }
+        views.extend(array.views().iter().map(|&view| {
+            if (view as u32) > arrow_data::MAX_INLINE_VIEW_LEN {
+                let mut out = arrow_data::ByteView::from(view);
+                out.buffer_index = remap[out.buffer_index as usize];
+                out.as_u128()
+            } else {
+                view
+            }
+        }));
+        match array.nulls() {
+            Some(n) => nulls.append_buffer(n),
+            None => nulls.append_n_non_nulls(array.len()),
+        }
     }
-    Ok(Arc::new(builder.finish()))
+    // SAFETY: every view is one of the input arrays' valid views, its buffer index mapped to the
+    // same buffer in `buffers` (same bytes, same offsets), so each still points at valid,
+    // already-validated data.
+    let array = unsafe {
+        GenericByteViewArray::<B>::new_unchecked(views.into(), buffers.into(), nulls.finish())
+    };
+    Ok(Arc::new(array))
 }
 
 fn concat_dictionaries<K: ArrowDictionaryKeyType>(
@@ -709,6 +749,50 @@ pub fn concat_batches<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn concat_string_views_keeps_shared_buffers_once() {
+        let long: Vec<String> = (0..64)
+            .map(|i| format!("a string longer than twelve bytes {i}"))
+            .collect();
+        let base = StringViewArray::from_iter_values(long.iter());
+        let pieces: Vec<ArrayRef> = (0..64)
+            .map(|i| Arc::new(base.slice(i, 1)) as ArrayRef)
+            .collect();
+        let refs: Vec<&dyn Array> = pieces.iter().map(|a| a.as_ref()).collect();
+        let out = concat(&refs).unwrap();
+        let out = out.as_string_view();
+        assert_eq!(out.data_buffers().len(), base.data_buffers().len());
+        assert_eq!(
+            out.iter()
+                .map(|v| v.unwrap().to_owned())
+                .collect::<Vec<_>>(),
+            long
+        );
+        // Distinct buffers are each kept, with nulls and inline values intact.
+        let other = StringViewArray::from(vec![
+            Some("short"),
+            None,
+            Some("another string longer than twelve"),
+        ]);
+        let out = concat(&[&base.slice(3, 2), &other, &base.slice(3, 1)]).unwrap();
+        let out = out.as_string_view();
+        assert_eq!(
+            out.data_buffers().len(),
+            base.data_buffers().len() + other.data_buffers().len()
+        );
+        assert_eq!(
+            out.iter().collect::<Vec<_>>(),
+            vec![
+                Some(long[3].as_str()),
+                Some(long[4].as_str()),
+                Some("short"),
+                None,
+                Some("another string longer than twelve"),
+                Some(long[3].as_str())
+            ]
+        );
+    }
+
     use super::*;
     use arrow_array::builder::{
         GenericListBuilder, Int32Builder as Int32ArrayBuilder, Int64Builder, ListViewBuilder,
